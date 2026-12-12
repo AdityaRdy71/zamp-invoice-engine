@@ -1,10 +1,12 @@
 import io
 import os
+import time
 from typing import Tuple
 from dotenv import load_dotenv
 from pypdf import PdfReader
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 from app.schemas import ExtractedInvoice
 
 load_dotenv()
@@ -16,6 +18,40 @@ Extract all invoice details from this document.
 - Extract subtotal, tax, and total as numbers (no currency symbols).
 """
 
+FALLBACK_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+]
+
+
+def _generate_with_fallback(
+    client: genai.Client,
+    contents: list,
+    config: types.GenerateContentConfig,
+) -> Tuple[object, str]:
+    last_error = None
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                return response, model_name
+            except APIError as e:
+                last_error = e
+                code = getattr(e, "code", None)
+                if code in (429, 503):
+                    time.sleep(1 + attempt)  # 1s, then 2s before failing over
+                    continue
+                if code in (400, 404):
+                    break  # skip unsupported/unavailable model immediately
+                raise
+    raise RuntimeError(f"All Gemini fallback models failed: {last_error}")
+
 
 def extract_invoice_from_bytes(
     file_bytes: bytes,
@@ -24,7 +60,7 @@ def extract_invoice_from_bytes(
     """
     Reads a PDF or image and returns:
     1. ExtractedInvoice (the structured data)
-    2. method_used (a note for our audit trace: Text vs. Vision/OCR)
+    2. method_used (a note for our audit trace: Text vs. Vision/OCR + model)
     """
     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
     lower_name = filename.lower()
@@ -57,16 +93,13 @@ def extract_invoice_from_bytes(
             types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
         ]
 
-    # 3. Call Gemini and force it to reply in our exact Pydantic schema
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ExtractedInvoice,
-            temperature=0.0,
-        ),
+    # 3. Call Gemini with retry + model fallback and enforce our Pydantic schema
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=ExtractedInvoice,
+        temperature=0.0,
     )
+    response, used_model = _generate_with_fallback(client, contents, config)
 
     invoice = ExtractedInvoice.model_validate_json(response.text)
-    return invoice, method_used
+    return invoice, f"{method_used} [{used_model}]"
